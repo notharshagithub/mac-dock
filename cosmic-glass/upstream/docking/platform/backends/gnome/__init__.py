@@ -1,1 +1,0 @@
-"""GNOME Shell bridge backend."""

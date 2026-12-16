@@ -14,6 +14,8 @@ This desktop capture shows the wallpaper through the dock and the icons growing 
 
 ## Download and install
 
+The package contains the installer and runtime files you need to use Glass Dock.
+
 1. Download [the Pop!_OS x86-64 package](https://github.com/notharshagithub/mac-dock/raw/refs/heads/main/downloads/cosmic-glass-pop-os-amd64.tar.xz).
 2. Open a terminal in the download folder and run:
 
@@ -46,23 +48,18 @@ Glass shows one dock at a time. It can use its own applets and the COSMIC Launch
 
 ## How it works
 
-- [`glassctl`](cosmic-glass/glassctl) installs and supervises the app in the graphical user session. It journals the COSMIC dock profile before changing it and restores the original profile when Glass turns off.
-- [`settings.py`](cosmic-glass/settings.py) provides the GTK 3 settings window. [`preferences.py`](cosmic-glass/preferences.py) validates settings changes.
-- [`session.py`](cosmic-glass/session.py) connects the [vendored Docking engine](cosmic-glass/upstream/docking) to Glass Dock's controller.
+- `glassctl` installs and supervises the app in the graphical user session. It journals the COSMIC dock profile before changing it and restores the original profile when Glass turns off.
+- `settings.py` provides the GTK 3 settings window. `preferences.py` validates settings changes.
+- `session.py` connects the bundled Docking engine to Glass Dock's controller.
 - The rendering and window stack uses **Python 3.12, GTK 3, PyGObject, Cairo, gtk-layer-shell and PyWayland**. COSMIC's Wayland protocols provide window tracking and actions.
 
-Run the recovery and settings tests from a source checkout:
-
-```sh
-/usr/bin/python3 -B -m unittest discover -s cosmic-glass/tests -v
-./build-package.sh
-```
+These files are inside the downloadable package.
 
 For troubleshooting, run `~/.local/share/cosmic-glass/glassctl status`. The most recent engine log lives in `~/.local/share/cosmic-glass/state/engine.log`.
 
 ## Credits and licensing
 
-Glass Dock extends [Docking at commit 4b8d785](https://github.com/edumucelli/docking/tree/4b8d785bfb99c6ae5851a0f3c75a259a974ca316), licensed GPL-3.0-or-later. The Docking source and Glass changes are included here. See [LICENSE](LICENSE) and [runtime notices](cosmic-glass/runtime/gtk-layer-shell-COPYRIGHT). PyWayland, CFFI, and pycparser carry their own notices in the bundled runtime metadata. [gtk-layer-shell source package](https://launchpad.net/ubuntu/+source/gtk-layer-shell/0.8.2-1build2).
+Glass Dock extends [Docking at commit 4b8d785](https://github.com/edumucelli/docking/tree/4b8d785bfb99c6ae5851a0f3c75a259a974ca316), licensed GPL-3.0-or-later. The package includes the Docking Python source and the Glass changes it runs. See [LICENSE](LICENSE) and the `runtime/gtk-layer-shell-COPYRIGHT` notice inside the package. PyWayland, CFFI, and pycparser carry their own notices in the bundled runtime metadata. [gtk-layer-shell source package](https://launchpad.net/ubuntu/+source/gtk-layer-shell/0.8.2-1build2).
 
 ## Detailed user guide
 
@@ -96,11 +93,11 @@ Select **Apply Changes** when you're done. For pin management, open **Pinned App
 
 ## Architecture walkthrough
 
-1. **The settings window submits changes.** [`settings.py`](cosmic-glass/settings.py) collects staged edits and invokes the controller. [`preferences.py`](cosmic-glass/preferences.py) checks values before the controller saves them.
-2. **The controller starts the engine and checks readiness.** [`glassctl`](cosmic-glass/glassctl) launches the engine in the user's graphical session. [`session.py`](cosmic-glass/session.py) confirms the window is mapped through Wayland layer shell and that the COSMIC backend can track and activate windows.
+1. **The settings window submits changes.** `settings.py` collects staged edits and invokes the controller. `preferences.py` checks values before the controller saves them.
+2. **The controller starts the engine and checks readiness.** `glassctl` launches the engine in the user's graphical session. `session.py` confirms the window is mapped through Wayland layer shell and that the COSMIC backend can track and activate windows.
 3. **Glass temporarily replaces the stock dock.** The controller records the user's COSMIC profile and writes a temporary profile override that leaves the other panels available. For a new account using the system defaults, turning Glass off removes that override so COSMIC reads its defaults again.
 4. **The renderer links pointer movement to icon geometry.** The Docking engine tracks the pointer, recalculates icon positions and scale, and draws the dock with Cairo. COSMIC's Wayland window protocols tell the engine which apps have open windows and allow actions such as focusing or minimizing them.
-5. **Recovery restores the original dock.** The recovery journal stays inside the app's state directory until restoration is complete. [`panel_reload.py`](cosmic-glass/panel_reload.py) checks whether the native dock has returned and reloads the COSMIC panel if needed.
+5. **Recovery restores the original dock.** The recovery journal stays inside the app's state directory until restoration is complete. `panel_reload.py` checks whether the native dock has returned and reloads the COSMIC panel if needed.
 
 By default, the installed app lives at `~/.local/share/cosmic-glass/`. Its preferences are in `state/config/docking/dock.json`, the engine log is `state/engine.log`, and an in-progress replacement uses `state/recovery.json`. The App Library and COSMIC login entries link back into the app bundle.
 

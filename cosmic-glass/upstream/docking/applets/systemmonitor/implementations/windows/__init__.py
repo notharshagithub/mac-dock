@@ -1,1 +1,0 @@
-"""Windows telemetry capability declarations."""

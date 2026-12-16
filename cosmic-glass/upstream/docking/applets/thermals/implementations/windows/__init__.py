@@ -1,1 +1,0 @@
-"""Windows thermal capability declarations."""
