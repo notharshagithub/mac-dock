@@ -36,6 +36,10 @@ This checks the download against the published [SHA256 checksum](downloads/SHA25
 
 Choose **Turn Off** to restore the stock COSMIC dock and keep Glass off at future logins. Choose **Uninstall** to restore the stock dock and remove Glass Dock. See the [recovery instructions](docs/GUIDE.md#verify-the-download-or-troubleshoot) if a session was interrupted.
 
+## Help and development
+
+[FAQ](FAQ.md) · [Support](SUPPORT.md) · [Desktop safety](docs/DESKTOP-SAFETY.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+
 ## Project details
 
 Glass Dock is based on [Docking](https://github.com/edumucelli/docking) and uses Python 3.12, GTK 3, Cairo, and COSMIC's Wayland protocols. See the [architecture walkthrough](docs/GUIDE.md#architecture-walkthrough) and [license](LICENSE).
