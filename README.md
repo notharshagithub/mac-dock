@@ -6,6 +6,12 @@ A floating dock for **Pop!_OS 24.04 LTS on x86-64 with COSMIC Wayland**. It brin
 
 The preview shows the actual dock renderer on a sample background. The dock can use a fully transparent shelf.
 
+## On a COSMIC desktop
+
+![Glass Dock on Pop!_OS with a transparent shelf and magnified app icons](docs/glass-dock-desktop.png)
+
+This desktop capture shows the wallpaper through the dock and the icons growing around the pointer. A small dot under an icon indicates an open app.
+
 ## Download and install
 
 1. Download [the Pop!_OS x86-64 package](https://github.com/notharshagithub/mac-dock/raw/refs/heads/main/downloads/cosmic-glass-pop-os-amd64.tar.xz).
@@ -57,3 +63,71 @@ For troubleshooting, run `~/.local/share/cosmic-glass/glassctl status`. The most
 ## Credits and licensing
 
 Glass Dock extends [Docking at commit 4b8d785](https://github.com/edumucelli/docking/tree/4b8d785bfb99c6ae5851a0f3c75a259a974ca316), licensed GPL-3.0-or-later. The Docking source and Glass changes are included here. See [LICENSE](LICENSE) and [runtime notices](cosmic-glass/runtime/gtk-layer-shell-COPYRIGHT). PyWayland, CFFI, and pycparser carry their own notices in the bundled runtime metadata. [gtk-layer-shell source package](https://launchpad.net/ubuntu/+source/gtk-layer-shell/0.8.2-1build2).
+
+## Detailed user guide
+
+### Try it before switching
+
+After installing, open the settings app and choose **Preview**. Move your pointer across the dock to see how magnification feels, then try opening **Applications**, **Launcher**, and **Workspaces**. These shortcuts open COSMIC's own tools. Choose **Stop Preview** when you're finished. Select **Turn On** when you're ready to use Glass as your dock.
+
+### Pick the appearance and behavior
+
+| I want to… | Setting to use |
+| --- | --- |
+| See the wallpaper behind the icons | Choose **Clear** under **Appearance → Theme**. |
+| Enlarge icons as the pointer passes over them | Enable **Magnify icons on hover** and adjust **Hover magnification (×)**. |
+| Put the dock along a different edge or on a different screen | Use **Screen edge** and **Display** in **Appearance**. |
+| Keep the dock visible all the time | Choose **Always visible** under **Behavior → Visibility**. |
+| Have it slide away when idle | Choose **Slide away when idle**, then adjust the hide and reveal delays. |
+| See apps only while they have an open window | Leave **Show open apps** on and **Show recently closed apps** off. Pinned launchers remain visible. |
+| Keep the shelf limited to my pins | Turn **Show open apps** and **Show recently closed apps** off. |
+| Pick a window when an app has several open | Set **Click a running app** to **Choose a window if several are open**. |
+
+Select **Apply Changes** when you're done. For pin management, open **Pinned Apps**, choose **Add App…**, then use **Move Up** and **Move Down** to arrange the list. Select a pin and choose **Remove Pin** to unpin it. The application remains installed.
+
+### Shut down, switch back, or uninstall
+
+| Action | What happens |
+| --- | --- |
+| Close the settings window | The dock continues running in the current session. |
+| Sign out or shut down after choosing **Turn On** | Glass starts again the next time you sign in to COSMIC. |
+| Choose **Turn Off** | Glass closes and restores the original COSMIC dock. It stays off at subsequent logins. |
+| Choose **Uninstall** | The control app restores the stock dock, then removes Glass Dock, its private settings, and its launcher registrations. |
+
+## Architecture walkthrough
+
+1. **The settings window submits changes.** [`settings.py`](cosmic-glass/settings.py) collects staged edits and invokes the controller. [`preferences.py`](cosmic-glass/preferences.py) checks values before the controller saves them.
+2. **The controller starts the engine and checks readiness.** [`glassctl`](cosmic-glass/glassctl) launches the engine in the user's graphical session. [`session.py`](cosmic-glass/session.py) confirms the window is mapped through Wayland layer shell and that the COSMIC backend can track and activate windows.
+3. **Glass temporarily replaces the stock dock.** The controller records the user's COSMIC profile and writes a temporary profile override that leaves the other panels available. For a new account using the system defaults, turning Glass off removes that override so COSMIC reads its defaults again.
+4. **The renderer links pointer movement to icon geometry.** The Docking engine tracks the pointer, recalculates icon positions and scale, and draws the dock with Cairo. COSMIC's Wayland window protocols tell the engine which apps have open windows and allow actions such as focusing or minimizing them.
+5. **Recovery restores the original dock.** The recovery journal stays inside the app's state directory until restoration is complete. [`panel_reload.py`](cosmic-glass/panel_reload.py) checks whether the native dock has returned and reloads the COSMIC panel if needed.
+
+By default, the installed app lives at `~/.local/share/cosmic-glass/`. Its preferences are in `state/config/docking/dock.json`, the engine log is `state/engine.log`, and an in-progress replacement uses `state/recovery.json`. The App Library and COSMIC login entries link back into the app bundle.
+
+## Verify the download or troubleshoot
+
+**Check the archive.** Download [`SHA256SUMS`](downloads/SHA256SUMS) next to the package and run the following command from that folder.
+
+```sh
+sha256sum -c SHA256SUMS
+```
+
+**Check your session.** Run `printf '%s\\n' "$XDG_CURRENT_DESKTOP" "$XDG_SESSION_TYPE"` from a terminal inside the desktop. The supported setup reports COSMIC and Wayland. If the settings app fails to open on a minimal install, check the GTK and Python dependencies in [Download and install](#download-and-install).
+
+**Check whether the engine is running.** Open the settings window, or run:
+
+```sh
+~/.local/share/cosmic-glass/glassctl status
+```
+
+If startup fails, the installed app's `state/engine.log` can help identify missing dependencies or a compositor problem.
+
+**Restore the stock dock after an interrupted session.** Start with **Turn Off** in the settings window. If Glass is already stopped and its status reports pending recovery, run:
+
+```sh
+~/.local/share/cosmic-glass/glassctl recover
+```
+
+## What was tested
+
+The published package was downloaded and matched against the tested archive. The release was tested on Pop!_OS 24.04 LTS, x86-64, and COSMIC Wayland. The checks covered a fresh install into empty per-user directories, dock startup, restoration of the default COSMIC dock profile, and uninstall. The release also passed 13 automated tests for settings, recovery, and migration.
