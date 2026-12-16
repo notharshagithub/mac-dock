@@ -17,3 +17,5 @@ jobs:
           persist-credentials: false
       - name: Validate the packaged application and documentation
         run: /usr/bin/python3 -B .github/checks/verify.py
+      - name: Build and validate the release candidate locally
+        run: /usr/bin/python3 -B .github/checks/verify_candidate.py

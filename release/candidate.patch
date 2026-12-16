@@ -1,0 +1,75 @@
+--- a/glassctl
++++ b/glassctl
+@@ -379,0 +380,15 @@
++def session_environment():
++    # A transient unit otherwise inherits the user manager's paths, which
++    # can differ from the session or terminal that invoked this controller.
++    environment = [
++        "PYTHONDONTWRITEBYTECODE=1",
++        f"XDG_CONFIG_HOME={CONFIG}",
++        f"XDG_DATA_HOME={DATA}",
++        f"COSMIC_GLASS_STATE={STATE}",
++    ]
++    for name in ("XDG_STATE_HOME", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"):
++        if value := os.environ.get(name):
++            environment.append(f"{name}={value}")
++    return environment
++
++
+@@ -394 +409 @@
+-        ("Environment", GLib.Variant("as", ["PYTHONDONTWRITEBYTECODE=1"])),
++        ("Environment", GLib.Variant("as", session_environment())),
+@@ -590,0 +606 @@
++    resume_mode = None
+@@ -593,3 +609,5 @@
+-        installed_state = INSTALL_DIR / "state"
+-        stop_command = "_suspend" if (installed_state / START_ON_LOGIN.name).is_file() else "disable"
+-        subprocess.run([str(INSTALL_DIR / "glassctl"), stop_command], check=True)
++        status = subprocess.run([str(INSTALL_DIR / "glassctl"), "status"], check=True,
++                                capture_output=True, text=True)
++        mode = json.loads(status.stdout)["mode"]
++        if mode in ("enable", "preview"):
++            resume_mode = mode
+@@ -616,2 +633,0 @@
+-        if upgrading:
+-            copy_dock_state(LEGACY_STATE if migrating else previous_state, bundle / "state")
+@@ -619,2 +635 @@
+-        if upgrading:
+-            INSTALL_DIR.rename(backup)
++        stopped = False
+@@ -621,0 +637,6 @@
++            if upgrading:
++                stop_command = "_suspend" if (previous_state / START_ON_LOGIN.name).is_file() else "disable"
++                subprocess.run([str(INSTALL_DIR / "glassctl"), stop_command], check=True)
++                stopped = True
++                copy_dock_state(LEGACY_STATE if migrating else previous_state, bundle / "state")
++                INSTALL_DIR.rename(backup)
+@@ -624,3 +645,3 @@
+-        except (OSError, subprocess.SubprocessError):
+-            if INSTALL_DIR.exists():
+-                INSTALL_DIR.rename(bundle)
++            if resume_mode is not None:
++                subprocess.run([str(INSTALL_DIR / "glassctl"), resume_mode], check=True)
++        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+@@ -627,0 +649,9 @@
++                if INSTALL_DIR.exists():
++                    stop = subprocess.run([str(INSTALL_DIR / "glassctl"), "_suspend"], check=False)
++                    if stop.returncode:
++                        retained = DATA / (staging.name + "-rollback")
++                        backup.rename(retained)
++                        raise RuntimeError(
++                            f"Upgrade recovery is pending. The previous installation is preserved at {retained}."
++                        )
++                    INSTALL_DIR.rename(bundle)
+@@ -628,0 +659,5 @@
++            elif not upgrading and INSTALL_DIR.exists():
++                INSTALL_DIR.rename(bundle)
++            if stopped and resume_mode is not None:
++                # A failed update should leave the old dock usable.
++                subprocess.run([str(INSTALL_DIR / "glassctl"), resume_mode], check=False)
+@@ -636,0 +672,5 @@
++    version_file = ROOT / "VERSION"
++    if version_file.is_file():
++        parser.add_argument("--version", action="version",
++                            version=f"COSMIC Glass Dock {version_file.read_text().strip()}")
++

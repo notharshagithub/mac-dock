@@ -15,7 +15,7 @@ With standard XDG paths the temporarily changed file is `~/.config/cosmic/com.sy
 
 **Turn Off** restores the original entries file or removes the temporary override when the original came from system defaults. If necessary, Glass asks COSMIC to restart its per-user panel process and checks for the stock dock applets. **Uninstall** restores the dock first, then removes the install folder and registrations.
 
-After a forced shutdown, a subsequent Glass startup can replay the recovery journal. An external modification to the same entries file can block automatic recovery. The controller retains the journal in that case so the saved and current states can be reviewed. Avoid deleting the package or journal manually when recovery is pending. Use the [troubleshooting steps](GUIDE.md#verify-the-download-or-troubleshoot).
+After a forced shutdown, a subsequent Glass startup can replay the recovery journal. An external modification to the same entries file can block automatic recovery. The controller retains the journal in that case so the saved and current states can be reviewed. When that conflict occurs, keep the current COSMIC file and recovery journal. Compare the intended panel list with the saved original before editing anything. If the external change should survive, reconcile it deliberately with the stock Dock entry. To retry the controller's original restore, first back up the external file separately and restore the controller-written temporary list, then run recovery. Avoid deleting the package or journal manually when recovery is pending. Use the [troubleshooting steps](GUIDE.md#verify-the-download-or-troubleshoot).
 
 ## Downloads and network behavior
 

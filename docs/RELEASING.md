@@ -11,6 +11,17 @@ The current public installer lives in [downloads](../downloads). It is an unvers
 
 CI validates pull requests and pushes. It never publishes a release or validates desktop behavior on an Ubuntu runner.
 
+## Local 1.0.0-rc.1 build
+
+The candidate can be built without touching the current download or publishing to GitHub:
+
+```sh
+./release/build-candidate.sh /path/to/review-artifacts
+/usr/bin/python3 -B .github/checks/verify_candidate.py
+```
+
+The builder verifies the immutable baseline digest, applies the reviewed patch, and adds the version and supplemental notices. [The input manifest](../release/UPSTREAM-INPUTS.tsv) records native and source checksums. [Candidate notes](../release/RELEASE-NOTES.md) and [installation instructions](../release/INSTALL.md) are ready for review. The versioned artifacts stay separate from the public downloads.
+
 ## Manual compatibility checklist
 
 Use Pop!_OS 24.04 LTS on x86-64 with COSMIC Wayland. Record display count and scaling, plus the COSMIC versions if available.

@@ -39,12 +39,11 @@ def verify_links(path):
             raise ValueError(f"{path.relative_to(ROOT)} has a missing link target {link}")
 
 
-def verify_package(destination):
-    downloads = ROOT / "downloads"
+def verify_package(destination, downloads=ROOT / "downloads", filename=ARCHIVE):
     checksum = (downloads / "SHA256SUMS").read_text().split()
-    archive = downloads / ARCHIVE
+    archive = downloads / filename
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    if checksum != [digest, ARCHIVE]:
+    if checksum != [digest, filename]:
         raise ValueError("Package checksum does not match SHA256SUMS")
     with tarfile.open(archive, mode="r:xz") as bundle:
         members = {}
