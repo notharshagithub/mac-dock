@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a reproducible Glass Dock problem
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read the [support guide](https://github.com/notharshagithub/mac-dock/blob/main/SUPPORT.md).
+        Remove usernames, window titles, local paths, tokens, and personal information from anything you attach.
+  - type: input
+    id: version
+    attributes:
+      label: Glass Dock version or download commit
+      description: For an unversioned download, give the source URL and approximate download date.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Pop!_OS version, CPU architecture, desktop and session
+      placeholder: Pop!_OS 24.04 LTS, x86-64, COSMIC, Wayland
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Error text and relevant sanitized logs
+      description: Paste a short excerpt. Avoid uploading the recovery journal or private configuration files.
