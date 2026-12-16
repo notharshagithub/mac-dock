@@ -35,6 +35,28 @@ sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0
 
 Use the COSMIC desktop session when launching the app. This package targets Pop!_OS 24.04 on Intel and AMD PCs. Other distributions, X11 sessions, and ARM were outside the test scope.
 
+### Install from the terminal
+
+On Pop!_OS 24.04 with COSMIC Wayland and an x86-64 processor, paste this block into a terminal. It downloads the package and its checksum, checks the download, then installs Glass Dock for your account.
+
+```sh
+(
+    set -e
+    download_dir=$(mktemp -d)
+    trap 'rm -rf -- "$download_dir"' EXIT
+    cd "$download_dir"
+    base=https://github.com/notharshagithub/mac-dock/raw/refs/heads/main/downloads
+    curl -fsSLO "$base/cosmic-glass-pop-os-amd64.tar.xz"
+    curl -fsSLO "$base/SHA256SUMS"
+    sha256sum -c SHA256SUMS
+    tar -xJf cosmic-glass-pop-os-amd64.tar.xz
+    cd cosmic-glass
+    ./glassctl deploy
+)
+```
+
+Open **COSMIC Glass Dock** from the App Library after installation. If `curl` or `xz` is missing, install `curl` and `xz-utils` through APT and run the block again.
+
 ## Use and customize
 
 - **Appearance** controls icon size, hover zoom, the theme, and dock position.
