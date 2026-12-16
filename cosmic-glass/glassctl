@@ -1,0 +1,715 @@
+#!/usr/bin/python3
+"""COSMIC Glass launcher and single-writer stock dock recovery controller."""
+import argparse
+import base64
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+from panel_reload import dock_applets, restore_stock_dock_surface, wait_until_dock_hidden
+from preferences import validate
+
+ROOT = Path(__file__).resolve().parent
+HOME = Path.home()
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
+STATE = Path(os.environ.get("COSMIC_GLASS_STATE") or ROOT / "state")
+LEGACY_STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "cosmic-glass"
+ENTRIES = CONFIG / "cosmic/com.system76.CosmicPanel/v1/entries"
+SYSTEM_COSMIC = Path("/usr/share/cosmic")
+INSTALL_DIR = DATA / "cosmic-glass"
+PREFERENCES = STATE / "config/docking/dock.json"
+JOURNAL = STATE / "recovery.json"
+READY = STATE / "ready.json"
+START_ON_LOGIN = STATE / "start-on-login"
+# Abstract sockets bypass filesystem path limits. Scope the name to this user's state directory.
+ADDRESS = "\0cosmic-glass-" + hashlib.sha256(
+    f"{os.getuid()}:{STATE.resolve()}".encode()
+).hexdigest()[:40]
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path, content, mode=0o600):
+    prefix = ".atomicwrite-glass-" if path == ENTRIES else f".{path.name}-"
+    fd, name = tempfile.mkstemp(prefix=prefix, dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            os.fchmod(file.fileno(), mode)
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(name, path)
+        sync_directory(path.parent)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def remove(path):
+    path.unlink(missing_ok=True)
+    sync_directory(path.parent)
+
+
+@contextlib.contextmanager
+def locked(name):
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (STATE / name).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def parse_profiles(content):
+    # COSMIC writes a RON list of quoted profile names with an optional trailing comma.
+    import re
+    content = re.sub(rb",\s*\]\s*$", b"]", content)
+    profiles = json.loads(content)
+    if not isinstance(profiles, list) or not all(isinstance(x, str) for x in profiles):
+        raise ValueError("Unrecognized COSMIC panel entries format")
+    if len(set(profiles)) != len(profiles):
+        raise ValueError("Duplicate profiles in COSMIC panel entries")
+    return profiles
+
+
+def stock_snapshot():
+    if ENTRIES.is_symlink() or (ENTRIES.exists() and not ENTRIES.is_file()):
+        raise ValueError(f"Invalid COSMIC profile list at {ENTRIES}")
+    if ENTRIES.parent.resolve() != ENTRIES.parent.absolute():
+        raise ValueError("COSMIC panel profile directory uses a symlink")
+    try:
+        before = ENTRIES.read_bytes()
+        mode = stat.S_IMODE(ENTRIES.stat().st_mode)
+        effective = before
+    except FileNotFoundError:
+        before, mode = None, 0o600
+        effective = (SYSTEM_COSMIC / ENTRIES.relative_to(CONFIG / "cosmic")).read_bytes()
+    dock_key = Path("com.system76.CosmicPanel.Dock/v1")
+    if not ((CONFIG / "cosmic" / dock_key).is_dir() or (SYSTEM_COSMIC / dock_key).is_dir()):
+        raise ValueError("Unable to identify the installed COSMIC Dock profile")
+    profiles = parse_profiles(effective)
+    if "Dock" not in profiles or len(profiles) < 2:
+        raise ValueError("Expected the stock Dock and at least one other COSMIC panel profile")
+    after = (json.dumps([profile for profile in profiles if profile != "Dock"], indent=4) + "\n").encode()
+    return before, after, mode
+
+
+def notify_panel_entries(content):
+    # COSMIC's config watcher ignores paired rename events. After the durable
+    # replacement, rewrite the same first byte to emit a data-change event
+    # without ever exposing a partially written profile.
+    fd = os.open(ENTRIES, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        if os.read(fd, len(content) + 1) != content:
+            raise RuntimeError("COSMIC settings changed before the panel could reload")
+        if os.pwrite(fd, content[:1], 0) != 1:
+            raise OSError("Could not notify COSMIC about the dock profile change")
+    finally:
+        os.close(fd)
+
+
+def dock_settings():
+    root = CONFIG / "cosmic"
+    result = {}
+    for component in ("CosmicPanel.Dock", "CosmicAppList", "CosmicPanelButton"):
+        folder = root / ("com.system76." + component) / "v1"
+        for file in folder.glob("*"):
+            if file.is_file() and not file.is_symlink() and not file.name.startswith("."):
+                result[str(file.relative_to(root))] = [
+                    base64.b64encode(file.read_bytes()).decode(),
+                    stat.S_IMODE(file.stat().st_mode),
+                ]
+    return result
+
+
+def hide_stock():
+    before, after, mode = stock_snapshot()
+    data = {
+        "path": str(ENTRIES),
+        "dock_settings": dock_settings(),
+        "applets": dock_applets(CONFIG),
+        "before": None if before is None else base64.b64encode(before).decode(),
+        "after": base64.b64encode(after).decode(),
+        "mode": mode,
+    }
+    atomic_write(JOURNAL, json.dumps(data).encode())
+    current = ENTRIES.read_bytes() if ENTRIES.exists() else None
+    if current != before or ENTRIES.is_symlink():
+        remove(JOURNAL)
+        raise RuntimeError("COSMIC settings changed while preparing the replacement")
+    ENTRIES.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(ENTRIES, after, mode)
+    notify_panel_entries(after)
+    wait_until_dock_hidden(CONFIG, restart_if_needed=before is None)
+    return data
+
+
+def restore(data=None):
+    if data is None:
+        if not JOURNAL.exists():
+            return False
+        data = json.loads(JOURNAL.read_text())
+    if data["path"] != str(ENTRIES) or ENTRIES.is_symlink():
+        raise ValueError("Recovery journal refers to a different COSMIC configuration")
+    saved_entries = data["before"]
+    before = None if saved_entries is None else base64.b64decode(saved_entries, validate=True)
+    after = base64.b64decode(data["after"], validate=True)
+    current = ENTRIES.read_bytes() if ENTRIES.exists() else None
+    if current != before:
+        if current != after:
+            raise RuntimeError(f"COSMIC settings changed externally. Recovery journal retained at {JOURNAL}")
+        if before is None:
+            remove(ENTRIES)
+        else:
+            atomic_write(ENTRIES, before, data["mode"])
+    for key, (content, mode) in data.get("dock_settings", {}).items():
+        path = CONFIG / "cosmic" / key
+        allowed = {CONFIG / "cosmic" / ("com.system76." + name) / "v1"
+                   for name in ("CosmicPanel.Dock", "CosmicAppList", "CosmicPanelButton")}
+        if path.parent in allowed and path.parent.resolve() == path.parent and path.parent.is_dir():
+            if not path.exists() and not path.is_symlink():
+                with path.open("xb") as restored:
+                    restored.write(base64.b64decode(content, validate=True))
+                    os.fchmod(restored.fileno(), mode)
+    if before is not None:
+        notify_panel_entries(before)
+    restore_stock_dock_surface(CONFIG, data.get("applets"))
+    if "dock_settings" in data:
+        saved = data["dock_settings"]
+        actual = dock_settings()
+        changed = sorted(k for k in saved.keys() | actual.keys() if saved.get(k) != actual.get(k))
+        if changed:
+            if STATE.is_dir():
+                atomic_write(STATE / "stock-difference.json", json.dumps(
+                    {"before": saved, "after": actual, "changed": changed}).encode())
+            print("Preserved external COSMIC edits: " + ", ".join(changed), file=sys.stderr)
+    if JOURNAL.exists():
+        remove(JOURNAL)
+    return True
+
+
+def ensure_preferences():
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not PREFERENCES.exists():
+        PREFERENCES.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(PREFERENCES, (ROOT / "defaults.json").read_bytes())
+    theme = PREFERENCES.parent / "themes/clear-glass.json"
+    if not theme.exists():
+        theme.parent.mkdir(exist_ok=True)
+        atomic_write(theme, (ROOT / "clear-glass.json").read_bytes())
+
+
+def update_preferences(changes):
+    ensure_preferences()
+    original = PREFERENCES.read_bytes()
+    data = json.loads(original)
+    data.update(validate(changes))
+    atomic_write(PREFERENCES, (json.dumps(data, indent=2) + "\n").encode())
+    return original
+
+
+def engine_environment():
+    environment = os.environ.copy()
+    environment["COSMIC_GLASS_STATE"] = str(STATE)
+    environment["COSMIC_GLASS_SUPERVISOR"] = str(os.getpid())
+    ensure_preferences()
+    return environment
+
+
+def start_engine(preview, benchmark=None):
+    READY.unlink(missing_ok=True)
+    command = [str(ROOT / "glass-runtime"), "--ready", str(READY)]
+    if preview:
+        command.append("--preview")
+    if benchmark:
+        command.extend(["--benchmark", str(benchmark)])
+    with (STATE / "engine.log").open("a") as log:
+        return subprocess.Popen(command, env=engine_environment(), stdout=log, stderr=log)
+
+
+def stop_engine(engine):
+    if engine.poll() is None:
+        engine.terminate()
+        try:
+            engine.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            engine.kill()
+            engine.wait()
+
+
+def wait_ready(engine):
+    deadline = time.monotonic() + 12
+    while engine.poll() is None and time.monotonic() < deadline:
+        if READY.exists():
+            return
+        time.sleep(.05)
+    raise RuntimeError(f"COSMIC dock did not become ready. See {STATE / 'engine.log'}")
+
+
+
+def serve(mode):
+    import struct
+
+    def on_signal(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    stopping = False
+    recovery = None
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    with locked("session.lock"), socket.socket(socket.AF_UNIX) as server:
+        restore()
+        engine = start_engine(preview=mode == "preview")
+        try:
+            wait_ready(engine)
+            if stopping:
+                return
+            if mode == "enable":
+                recovery = hide_stock()
+            server.bind(ADDRESS)
+            server.listen()
+            server.settimeout(.25)
+            while not stopping and engine.poll() is None:
+                if not (ROOT / "glass-runtime").is_file() or not (ROOT / "settings.py").is_file():
+                    break
+                try:
+                    client, _ = server.accept()
+                except TimeoutError:
+                    continue
+                with client:
+                    client.settimeout(2)
+                    _, uid, _ = struct.unpack("3i", client.getsockopt(
+                        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+                    ))
+                    if uid != os.getuid():
+                        continue
+                    try:
+                        with client.makefile("rb") as stream:
+                            request = stream.read(262145)
+                        if len(request) > 262144:
+                            raise ValueError("The preferences request is too large.")
+                        if request == b"stop":
+                            restore(recovery)
+                            recovery = None
+                            stopping = True
+                        elif request == b"preferences":
+                            engine.send_signal(signal.SIGUSR1)
+                        elif request.startswith(b"configure "):
+                            changes = validate(json.loads(request.removeprefix(b"configure ")))
+                            stop_engine(engine)
+                            previous = None
+                            try:
+                                previous = update_preferences(changes)
+                                engine = start_engine(preview=mode == "preview")
+                                wait_ready(engine)
+                            except (OSError, ValueError, RuntimeError):
+                                stop_engine(engine)
+                                if previous is not None:
+                                    atomic_write(PREFERENCES, previous)
+                                engine = start_engine(preview=mode == "preview")
+                                wait_ready(engine)
+                                raise
+                        health = json.loads(READY.read_text())
+                        reply = {"mode": "stopping" if stopping else mode, "engine": health}
+                    except (OSError, ValueError, RuntimeError) as error:
+                        reply = {"error": str(error)}
+                    try:
+                        client.sendall(json.dumps(reply).encode())
+                    except OSError:
+                        pass
+        finally:
+            try:
+                restore(recovery)
+            finally:
+                stop_engine(engine)
+                READY.unlink(missing_ok=True)
+    if ROOT == INSTALL_DIR and not ROOT.exists():
+        remove_registration()
+
+
+def send(request):
+    with socket.socket(socket.AF_UNIX) as client:
+        if request == "stop":
+            timeout = 48
+        else:
+            timeout = 32 if request.startswith("configure ") else 3
+        client.settimeout(timeout)
+        try:
+            client.connect(ADDRESS)
+        except ConnectionRefusedError:
+            return None
+        client.sendall(request.encode())
+        client.shutdown(socket.SHUT_WR)
+        with client.makefile("rb") as response:
+            data = json.load(response)
+        if "error" in data:
+            raise RuntimeError(data["error"])
+        return data
+
+
+def disable():
+    send("stop")
+    deadline = time.monotonic() + 8
+    while True:
+        try:
+            with locked("session.lock"):
+                restore()
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("The dock controller did not finish shutting down")
+            time.sleep(.1)
+
+
+def session_service(*, mode=None):
+    from gi.repository import Gio, GLib
+
+    executable = str(Path(__file__).resolve())
+    commands = [("ExecStart", [sys.executable, executable, "settings"])]
+    if mode is not None:
+        commands = [
+            ("ExecStart", [sys.executable, executable, "_serve", mode]),
+            ("ExecStopPost", [sys.executable, executable, "recover"]),
+        ]
+    properties = [
+        ("Description", GLib.Variant("s", "COSMIC Glass Dock")),
+        ("Type", GLib.Variant("s", "exec")),
+        ("PartOf", GLib.Variant("as", ["graphical-session.target"])),
+        ("Environment", GLib.Variant("as", ["PYTHONDONTWRITEBYTECODE=1"])),
+        *((key, GLib.Variant("a(sasb)", [(args[0], args, key == "ExecStopPost")])) for key, args in commands),
+    ]
+    connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    connection.call_sync(
+        "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager", "StartTransientUnit",
+        GLib.Variant("(ssa(sv)a(sa(sv)))", (
+            f"cosmic-glass-app-{os.getpid()}-{time.monotonic_ns()}.service", "fail", properties, [],
+        )),
+        None, Gio.DBusCallFlags.NONE, 5000, None,
+    )
+
+
+def start(mode):
+    running = send("status")
+    if running and running["mode"] == mode:
+        return running
+    if running:
+        disable()
+    controller = None
+    if ROOT == INSTALL_DIR:
+        session_service(mode=mode)
+    else:
+        with (STATE / "controller.log").open("a") as log:
+            controller = subprocess.Popen(
+                [sys.executable, __file__, "_serve", mode],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+            )
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and (controller is None or controller.poll() is None):
+        status = send("status")
+        if status and status["mode"] == mode:
+            return status
+        time.sleep(.1)
+    if controller is not None and controller.poll() is None:
+        controller.terminate()
+        controller.wait(timeout=8)
+    log = "engine.log" if controller is None else "controller.log"
+    raise RuntimeError(f"Could not start the dock. See {STATE / log}")
+
+
+def benchmark():
+    with locked("session.lock"):
+        restore()
+        destination = STATE / "benchmark.json"
+        destination.unlink(missing_ok=True)
+        engine = start_engine(preview=True, benchmark=destination)
+        try:
+            wait_ready(engine)
+            engine.wait(timeout=15)
+            return json.loads(destination.read_text())
+        finally:
+            stop_engine(engine)
+            READY.unlink(missing_ok=True)
+
+
+BUNDLED_LAUNCHER = "cosmic-glass.desktop"
+LOGIN_LAUNCHER = "cosmic-glass-login.desktop"
+
+
+def set_start_on_login(enabled):
+    if enabled:
+        STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write(START_ON_LOGIN, b"enabled\n")
+    elif START_ON_LOGIN.exists():
+        remove(START_ON_LOGIN)
+
+
+def login():
+    if "COSMIC" not in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":"):
+        return
+    if START_ON_LOGIN.is_file():
+        start("enable")
+    elif JOURNAL.exists():
+        with locked("session.lock"):
+            restore()
+
+
+def register_login():
+    entry = ROOT / LOGIN_LAUNCHER
+    directory = CONFIG / "autostart"
+    link = directory / LOGIN_LAUNCHER
+    if os.path.lexists(link):
+        if not link.is_symlink() or link.readlink() != entry:
+            raise RuntimeError(f"An existing login entry is already using {link}")
+    command = str(ROOT / "glassctl")
+    for char in ('\\', '"', '`', '$'):
+        command = command.replace(char, '\\' + char)
+    atomic_write(entry, (
+        "[Desktop Entry]\nType=Application\nName=COSMIC Glass Dock at login\n"
+        f'Exec="{command}" login\nTryExec={ROOT / "glassctl"}\n'
+        "Terminal=false\nNoDisplay=true\n"
+    ).encode(), 0o644)
+    directory.mkdir(parents=True, exist_ok=True)
+    if not link.is_symlink():
+        link.symlink_to(entry)
+        sync_directory(directory)
+
+
+def remove_registration():
+    for parent, name in (
+        (DATA / "applications", BUNDLED_LAUNCHER),
+        (CONFIG / "autostart", BUNDLED_LAUNCHER),
+        (CONFIG / "autostart", LOGIN_LAUNCHER),
+    ):
+        path = parent / name
+        if path.is_symlink():
+            if path.readlink() == INSTALL_DIR / name:
+                remove(path)
+        elif path.is_file() and b"\nX-COSMIC-Glass-Managed=true\n" in path.read_bytes():
+            remove(path)
+
+
+def register_app_library():
+    entry = ROOT / BUNDLED_LAUNCHER
+    command = str(ROOT / "glassctl")
+    for char in ('\\', '"', '`', '$'):
+        command = command.replace(char, '\\' + char)
+    atomic_write(entry, (
+        "[Desktop Entry]\nType=Application\nName=COSMIC Glass Dock\n"
+        f'Exec="{command}" settings\nTryExec={ROOT / "glassctl"}\n'
+        "Icon=preferences-desktop\nStartupWMClass=cosmic-glass\nTerminal=false\n"
+        "Comment=Control the custom COSMIC dock\nKeywords=Dock;Skin;Panel;\n"
+        "X-COSMIC-Glass-Managed=true\n"
+    ).encode(), 0o644)
+    directory = DATA / "applications"
+    directory.mkdir(parents=True, exist_ok=True)
+    link = directory / BUNDLED_LAUNCHER
+    if link.is_symlink() and link.readlink() == entry:
+        return
+    if os.path.lexists(link):
+        if link.is_symlink() or not link.is_file() or b"\nX-COSMIC-Glass-Managed=true\n" not in link.read_bytes():
+            raise RuntimeError(f"An existing launcher is already using {link}")
+        remove(link)
+    link.symlink_to(entry)
+    sync_directory(directory)
+
+
+STATE_FOLDERS = (
+    "config/docking", "engine-state/docking", "cache/docking", "data/docking",
+    "cache/fontconfig", "cache/mesa_shader_cache",
+)
+STATE_LOGS = ("engine.log", "controller.log", "benchmark.json")
+STATE_FILES = (*STATE_LOGS, START_ON_LOGIN.name)
+TRANSIENT_FILES = ("ready.json", "ready.tmp", "session.lock")
+
+
+def purge_app_state(state=None):
+    state = STATE if state is None else state
+    if (state / "recovery.json").exists():
+        raise RuntimeError("Recover the stock dock before removing Glass state.")
+    if state.is_symlink():
+        raise RuntimeError(f"Unexpected symbolic link at {state}")
+    for relative in STATE_FOLDERS:
+        path = state / relative
+        if path.parent.is_symlink():
+            continue
+        if path.is_symlink():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+    for name in (*STATE_FILES, *TRANSIENT_FILES):
+        (state / name).unlink(missing_ok=True)
+    for path in (state / "config", state / "engine-state", state / "cache", state / "data", state):
+        if path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
+            path.rmdir()
+
+
+def copy_dock_state(source, destination):
+    if (source / "recovery.json").exists():
+        raise RuntimeError(f"Recover the stock dock before moving state from {source}")
+    for relative in STATE_FOLDERS:
+        path = source / relative
+        if path.is_dir() and not path.is_symlink() and not path.parent.is_symlink():
+            shutil.copytree(path, destination / relative, symlinks=True)
+    for name in STATE_FILES:
+        path = source / name
+        if path.is_file() and not path.is_symlink():
+            destination.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.copy2(path, destination / name)
+    if destination.exists():
+        destination.chmod(0o700)
+
+
+def verify_installed_bundle():
+    marker = INSTALL_DIR / "package-id"
+    if INSTALL_DIR.is_symlink() or not marker.is_file() or marker.read_text().strip() != "cosmic-glass":
+        raise RuntimeError(f"Unexpected app folder at {INSTALL_DIR}")
+
+
+def deploy():
+    if ROOT == INSTALL_DIR:
+        register_app_library()
+        register_login()
+        return
+    upgrading = INSTALL_DIR.exists()
+    if upgrading:
+        verify_installed_bundle()
+        installed_state = INSTALL_DIR / "state"
+        stop_command = "_suspend" if (installed_state / START_ON_LOGIN.name).is_file() else "disable"
+        subprocess.run([str(INSTALL_DIR / "glassctl"), stop_command], check=True)
+    DATA.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".cosmic-glass-", dir=DATA) as temporary:
+        staging = Path(temporary)
+        bundle = staging / "app"
+        ignored = shutil.ignore_patterns("__pycache__")
+        locale_dir = ROOT / "upstream/docking/locale"
+
+        def ignore(directory, entries):
+            names = ignored(directory, entries)
+            path = Path(directory)
+            if path.is_relative_to(locale_dir):
+                # gettext loads compiled catalogs only.
+                names.update(name for name in entries if name.endswith((".po", ".pot")))
+            if path == ROOT:
+                names.add("state")
+            return names
+
+        shutil.copytree(ROOT, bundle, symlinks=True, ignore=ignore)
+        previous_state = INSTALL_DIR / "state"
+        migrating = upgrading and not previous_state.exists() and LEGACY_STATE.exists()
+        if upgrading:
+            copy_dock_state(LEGACY_STATE if migrating else previous_state, bundle / "state")
+        backup = staging / "previous"
+        if upgrading:
+            INSTALL_DIR.rename(backup)
+        try:
+            bundle.rename(INSTALL_DIR)
+            subprocess.run([str(INSTALL_DIR / "glassctl"), "register"], check=True)
+        except (OSError, subprocess.SubprocessError):
+            if INSTALL_DIR.exists():
+                INSTALL_DIR.rename(bundle)
+            if backup.exists():
+                backup.rename(INSTALL_DIR)
+            raise
+        if migrating:
+            purge_app_state(LEGACY_STATE)
+    print(f"COSMIC Glass installed at {INSTALL_DIR}.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=(
+        "preview", "enable", "disable", "status", "recover", "benchmark", "settings",
+        "deploy", "register", "uninstall", "open-controls", "_serve",
+        "get-settings", "apply-settings", "preferences", "login", "_suspend",
+    ))
+    parser.add_argument("mode", nargs="?", choices=("preview", "enable"))
+    arguments = parser.parse_args()
+    command = arguments.command
+    if command == "recover" and not JOURNAL.exists():
+        print("No recovery is pending.")
+        return
+    if command in ("preview", "enable", "_serve", "benchmark"):
+        STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    if command == "_serve":
+        serve(arguments.mode)
+    elif command in ("preview", "enable"):
+        status = start(command)
+        if command == "enable":
+            set_start_on_login(True)
+        print(json.dumps(status, indent=2))
+    elif command in ("disable", "_suspend"):
+        if command == "disable":
+            set_start_on_login(False)
+        disable()
+        print("Dock stopped. Any pending stock dock recovery has been applied.")
+    elif command == "status":
+        print(json.dumps(send("status") or {"mode": "stopped", "recovery_pending": JOURNAL.exists()}, indent=2))
+    elif command == "recover":
+        with locked("session.lock"):
+            print("Recovery completed." if restore() else "No recovery is pending.")
+    elif command == "benchmark":
+        print(json.dumps(benchmark(), indent=2))
+    elif command == "settings":
+        subprocess.run([sys.executable, str(ROOT / "settings.py")], check=True)
+    elif command == "open-controls":
+        if ROOT == INSTALL_DIR:
+            session_service()
+        else:
+            subprocess.Popen([sys.executable, str(ROOT / "settings.py")], start_new_session=True)
+    elif command == "get-settings":
+        ensure_preferences()
+        print(PREFERENCES.read_text())
+    elif command == "apply-settings":
+        changes = validate(json.load(sys.stdin))
+        result = send("configure " + json.dumps(changes))
+        if result is None:
+            with locked("session.lock"):
+                update_preferences(changes)
+        print("Dock settings saved.")
+    elif command == "preferences":
+        if send("preferences") is None:
+            start("preview")
+            send("preferences")
+    elif command == "deploy":
+        deploy()
+    elif command == "register":
+        register_app_library()
+        register_login()
+    elif command == "login":
+        login()
+    elif command == "uninstall":
+        set_start_on_login(False)
+        disable()
+        remove_registration()
+        if ROOT == INSTALL_DIR:
+            verify_installed_bundle()
+            shutil.rmtree(INSTALL_DIR)
+        else:
+            purge_app_state()
+        print("Stock dock restored. COSMIC Glass removed.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)

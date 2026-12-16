@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+cosmic-glass/state/
+cosmic-glass/cosmic-glass.desktop
+cosmic-glass/cosmic-glass-login.desktop
